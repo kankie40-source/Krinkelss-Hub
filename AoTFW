@@ -1,0 +1,1302 @@
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+
+local localPlayer = Players.LocalPlayer
+local parent = (gethui and gethui()) or CoreGui
+
+for _, name in ipairs({ "EmptyTestUI", "KrinkHubUI" }) do
+	local old = parent:FindFirstChild(name)
+	if old then
+		old:Destroy()
+	end
+end
+
+local connections = {}
+local function track(signal, fn)
+	local conn = STATE.connect(signal, fn)
+	table.insert(connections, conn)
+	return conn
+end
+
+-- ============================================================================
+-- Feature Implementation Layer (decoupled from UI)
+-- ============================================================================
+local PREFS_PATH = "krink_gameplay_prefs.json"
+
+local function loadPreferences()
+	local defaults = { gas = false, blades = false }
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then
+		return defaults
+	end
+	local ok, result = pcall(function()
+		if not isfile(PREFS_PATH) then
+			return defaults
+		end
+		local decoded = HttpService:JSONDecode(readfile(PREFS_PATH))
+		if type(decoded) ~= "table" then
+			return defaults
+		end
+		return {
+			gas = decoded.gas == true,
+			blades = decoded.blades == true,
+		}
+	end)
+	return if ok and type(result) == "table" then result else defaults
+end
+
+local function savePreferences(prefs)
+	if type(writefile) ~= "function" then
+		return false
+	end
+	local ok = pcall(function()
+		writefile(PREFS_PATH, HttpService:JSONEncode({
+			gas = prefs.gas == true,
+			blades = prefs.blades == true,
+		}))
+	end)
+	return ok
+end
+
+local GameplayFeatures = {}
+GameplayFeatures._state = {
+	gas = false,
+	blades = false,
+}
+GameplayFeatures._gasConns = {}
+GameplayFeatures._bladeConns = {}
+GameplayFeatures._charConn = nil
+
+local function disconnectList(list)
+	for _, conn in ipairs(list) do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(list)
+end
+
+local function getGearFolder(character)
+	local char = character or (localPlayer and localPlayer.Character)
+	if not char then
+		return nil, "Character not loaded"
+	end
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return nil, "Humanoid not found"
+	end
+	local gear = humanoid:FindFirstChild("Gear")
+	if not gear then
+		return nil, "Gear system unavailable in this game"
+	end
+	return gear, nil
+end
+
+function GameplayFeatures.checkSupport(featureKey)
+	local gear, err = getGearFolder()
+	if not gear then
+		return false, err
+	end
+	if featureKey == "gas" then
+		local gasVal = gear:FindFirstChild("Gas")
+		if not gasVal or not gasVal:IsA("ValueBase") then
+			return false, "Gas value not found"
+		end
+		return true, nil
+	elseif featureKey == "blades" then
+		local bladesVal = gear:FindFirstChild("Blades")
+		if not bladesVal or not bladesVal:IsA("ValueBase") then
+			return false, "Blades value not found"
+		end
+		return true, nil
+	end
+	return false, "Unknown feature"
+end
+
+function GameplayFeatures._applyGasLock(gear)
+	disconnectList(GameplayFeatures._gasConns)
+	if not GameplayFeatures._state.gas or not gear then
+		return
+	end
+
+	local gasVal = gear:FindFirstChild("Gas")
+	if not gasVal or not gasVal:IsA("ValueBase") then
+		return
+	end
+
+	local MAX_GAS = 2000
+	local function refillGas()
+		if GameplayFeatures._state.gas and gasVal.Parent and gasVal.Value < MAX_GAS then
+			gasVal.Value = MAX_GAS
+		end
+	end
+
+	refillGas()
+	table.insert(GameplayFeatures._gasConns, gasVal.Changed:Connect(refillGas))
+	table.insert(GameplayFeatures._gasConns, RunService.Heartbeat:Connect(refillGas))
+end
+
+function GameplayFeatures._applyBladeLock(gear, character)
+	disconnectList(GameplayFeatures._bladeConns)
+	if not GameplayFeatures._state.blades or not gear then
+		return
+	end
+
+	local bladesVal = gear:FindFirstChild("Blades")
+	if not bladesVal or not bladesVal:IsA("ValueBase") then
+		return
+	end
+
+	local char = character or (localPlayer and localPlayer.Character)
+	local gearScript = char and char:FindFirstChild("Gear")
+	local events = gearScript and gearScript:FindFirstChild("Events")
+	local brokenBladesRemote = events and events:FindFirstChild("BrokenBlades")
+	local playerGui = localPlayer and localPlayer:FindFirstChild("PlayerGui")
+
+	local MAX_BLADES = 8
+	local hookedGuiLabels = setmetatable({}, { __mode = "k" })
+
+	local function getBladesLabel()
+		if not playerGui then
+			return nil
+		end
+		local bladesGui = playerGui:FindFirstChild("BladesGui")
+		return bladesGui and bladesGui:FindFirstChildOfClass("TextLabel")
+	end
+
+	local function keepSupplyFull()
+		if not GameplayFeatures._state.blades then
+			return
+		end
+		if bladesVal.Parent and bladesVal.Value ~= MAX_BLADES then
+			bladesVal.Value = MAX_BLADES
+		end
+		local label = getBladesLabel()
+		if label and label.Text ~= "8/8" then
+			label.Text = "8/8"
+		end
+	end
+
+	local function hookBladesLabel(label)
+		if not label or hookedGuiLabels[label] then
+			return
+		end
+		hookedGuiLabels[label] = true
+		table.insert(GameplayFeatures._bladeConns, label:GetPropertyChangedSignal("Text"):Connect(function()
+			if GameplayFeatures._state.blades and label.Text ~= "8/8" then
+				label.Text = "8/8"
+			end
+		end))
+	end
+
+	keepSupplyFull()
+	hookBladesLabel(getBladesLabel())
+
+	table.insert(GameplayFeatures._bladeConns, bladesVal.Changed:Connect(function()
+		keepSupplyFull()
+	end))
+
+	if playerGui then
+		table.insert(GameplayFeatures._bladeConns, playerGui.ChildAdded:Connect(function(child)
+			if child.Name == "BladesGui" then
+				task.defer(function()
+					hookBladesLabel(child:FindFirstChildOfClass("TextLabel"))
+					keepSupplyFull()
+				end)
+			end
+		end))
+	end
+
+	if brokenBladesRemote and brokenBladesRemote:IsA("RemoteEvent") then
+		table.insert(GameplayFeatures._bladeConns, brokenBladesRemote.OnClientEvent:Connect(function()
+			task.defer(keepSupplyFull)
+		end))
+	end
+
+	table.insert(GameplayFeatures._bladeConns, RunService.Heartbeat:Connect(keepSupplyFull))
+end
+
+function GameplayFeatures._ensureCharacterListener()
+	if GameplayFeatures._charConn then
+		return
+	end
+	GameplayFeatures._charConn = localPlayer.CharacterAdded:Connect(function(newChar)
+		task.defer(function()
+			local deadline = os.clock() + 6
+			while os.clock() < deadline do
+				local gear = getGearFolder(newChar)
+				if gear and gear:FindFirstChild("Gas") and gear:FindFirstChild("Blades") then
+					if GameplayFeatures._state.gas then
+						GameplayFeatures._applyGasLock(gear)
+					end
+					if GameplayFeatures._state.blades then
+						GameplayFeatures._applyBladeLock(gear, newChar)
+					end
+					return
+				end
+				task.wait(0.2)
+			end
+		end)
+	end)
+end
+
+function GameplayFeatures.setInfiniteGas(enabled)
+	if enabled then
+		local ok, err = GameplayFeatures.checkSupport("gas")
+		if not ok then
+			GameplayFeatures._state.gas = false
+			disconnectList(GameplayFeatures._gasConns)
+			return false, err
+		end
+		GameplayFeatures._state.gas = true
+		GameplayFeatures._ensureCharacterListener()
+		local gear = getGearFolder()
+		GameplayFeatures._applyGasLock(gear)
+		return true, nil
+	else
+		GameplayFeatures._state.gas = false
+		disconnectList(GameplayFeatures._gasConns)
+		return true, nil
+	end
+end
+
+function GameplayFeatures.setInfiniteBlades(enabled)
+	if enabled then
+		local ok, err = GameplayFeatures.checkSupport("blades")
+		if not ok then
+			GameplayFeatures._state.blades = false
+			disconnectList(GameplayFeatures._bladeConns)
+			return false, err
+		end
+		GameplayFeatures._state.blades = true
+		GameplayFeatures._ensureCharacterListener()
+		local gear = getGearFolder()
+		GameplayFeatures._applyBladeLock(gear, localPlayer.Character)
+		return true, nil
+	else
+		GameplayFeatures._state.blades = false
+		disconnectList(GameplayFeatures._bladeConns)
+		return true, nil
+	end
+end
+
+function GameplayFeatures.destroy()
+	GameplayFeatures._state.gas = false
+	GameplayFeatures._state.blades = false
+	disconnectList(GameplayFeatures._gasConns)
+	disconnectList(GameplayFeatures._bladeConns)
+	if GameplayFeatures._charConn and GameplayFeatures._charConn.Connected then
+		GameplayFeatures._charConn:Disconnect()
+		GameplayFeatures._charConn = nil
+	end
+end
+
+-- ============================================================================
+-- UI Layer
+-- ============================================================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "KrinkHubUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = parent
+
+local cursorOutline = Drawing.new("Triangle")
+cursorOutline.Visible = false
+cursorOutline.Filled = false
+cursorOutline.Thickness = 2
+cursorOutline.Color = Color3.fromRGB(15, 16, 22)
+cursorOutline.ZIndex = 9998
+
+local cursorFill = Drawing.new("Triangle")
+cursorFill.Visible = false
+cursorFill.Filled = true
+cursorFill.Color = Color3.fromRGB(245, 247, 255)
+cursorFill.ZIndex = 9999
+
+local cleanedUp = false
+local function destroyUI()
+	if cleanedUp then
+		return
+	end
+	cleanedUp = true
+
+	GameplayFeatures.destroy()
+
+	for _, conn in ipairs(connections) do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(connections)
+
+	pcall(function()
+		cursorOutline.Visible = false
+		cursorOutline:Remove()
+	end)
+	pcall(function()
+		cursorFill.Visible = false
+		cursorFill:Remove()
+	end)
+
+	if screenGui and screenGui.Parent then
+		screenGui:Destroy()
+	end
+end
+
+STATE.onCleanup(destroyUI)
+
+local FULL_SIZE = UDim2.fromOffset(580, 400)
+local MINIMIZED_SIZE = UDim2.fromOffset(580, 42)
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = FULL_SIZE
+main.Position = UDim2.fromScale(0.5, 0.5)
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.BackgroundColor3 = Color3.fromRGB(17, 18, 24)
+main.BorderSizePixel = 0
+main.ClipsDescendants = true
+main.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 10)
+mainCorner.Parent = main
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(64, 62, 92)
+mainStroke.Thickness = 1
+mainStroke.Parent = main
+
+local mainBgGradient = Instance.new("UIGradient")
+mainBgGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(24, 23, 36)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(18, 19, 26)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(16, 20, 30)),
+})
+mainBgGradient.Rotation = 135
+mainBgGradient.Parent = main
+
+-- Top Bar
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 42)
+topBar.BackgroundColor3 = Color3.fromRGB(24, 25, 34)
+topBar.BackgroundTransparency = 0.15
+topBar.BorderSizePixel = 0
+topBar.Parent = main
+
+local topDivider = Instance.new("Frame")
+topDivider.Size = UDim2.new(1, 0, 0, 1)
+topDivider.Position = UDim2.new(0, 0, 1, -1)
+topDivider.BackgroundColor3 = Color3.fromRGB(58, 56, 84)
+topDivider.BorderSizePixel = 0
+topDivider.Parent = topBar
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Name = "Title"
+titleLabel.Size = UDim2.new(1, -100, 1, 0)
+titleLabel.Position = UDim2.fromOffset(14, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "Krink"
+titleLabel.TextColor3 = Color3.fromRGB(244, 246, 255)
+titleLabel.TextSize = 16
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = topBar
+
+local function makeHeaderButton(text, xOffset, hoverColor)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(28, 26)
+	btn.Position = UDim2.new(1, xOffset, 0.5, 0)
+	btn.AnchorPoint = Vector2.new(0, 0.5)
+	btn.BackgroundColor3 = Color3.fromRGB(36, 38, 50)
+	btn.BorderSizePixel = 0
+	btn.Text = text
+	btn.TextColor3 = Color3.fromRGB(220, 224, 238)
+	btn.TextSize = 14
+	btn.Font = Enum.Font.GothamBold
+	btn.AutoButtonColor = false
+	btn.Parent = topBar
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 6)
+	c.Parent = btn
+
+	track(btn.MouseEnter, function()
+		TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = hoverColor }):Play()
+	end)
+	track(btn.MouseLeave, function()
+		TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = Color3.fromRGB(36, 38, 50) }):Play()
+	end)
+	return btn
+end
+
+local minBtn = makeHeaderButton("-", -68, Color3.fromRGB(64, 68, 92))
+local closeBtn = makeHeaderButton("X", -36, Color3.fromRGB(190, 58, 64))
+track(closeBtn.MouseButton1Click, destroyUI)
+
+-- Body Container
+local body = Instance.new("Frame")
+body.Name = "Body"
+body.Size = UDim2.new(1, 0, 1, -42)
+body.Position = UDim2.fromOffset(0, 42)
+body.BackgroundTransparency = 1
+body.Parent = main
+
+local minimized = false
+track(minBtn.MouseButton1Click, function()
+	minimized = not minimized
+	minBtn.Text = minimized and "+" or "-"
+	local targetSize = minimized and MINIMIZED_SIZE or FULL_SIZE
+	TweenService:Create(main, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = targetSize,
+	}):Play()
+end)
+
+-- Dragging
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+track(topBar.InputBegan, function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = main.Position
+	end
+end)
+
+track(UserInputService.InputChanged, function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		main.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+track(UserInputService.InputEnded, function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+-- Hover Cursor (renders above CoreGui when hovering over KrinkHubUI)
+track(RunService.RenderStepped, function()
+	if cleanedUp or not screenGui or not screenGui.Parent or not screenGui.Enabled then
+		cursorOutline.Visible = false
+		cursorFill.Visible = false
+		return
+	end
+
+	local mousePos = UserInputService:GetMouseLocation()
+	local guiInset = GuiService:GetGuiInset()
+	local uiMouse = mousePos - guiInset
+
+	local pos = main.AbsolutePosition
+	local size = main.AbsoluteSize
+	local hovering = dragging
+		or (uiMouse.X >= pos.X and uiMouse.X <= pos.X + size.X and uiMouse.Y >= pos.Y and uiMouse.Y <= pos.Y + size.Y)
+
+	if hovering then
+		local a = mousePos
+		local b = mousePos + Vector2.new(0, 17)
+		local c = mousePos + Vector2.new(12, 12)
+
+		cursorOutline.PointA = a
+		cursorOutline.PointB = b
+		cursorOutline.PointC = c
+		cursorOutline.Visible = true
+
+		cursorFill.PointA = a
+		cursorFill.PointB = b
+		cursorFill.PointC = c
+		cursorFill.Visible = true
+	else
+		cursorOutline.Visible = false
+		cursorFill.Visible = false
+	end
+end)
+
+-- Notification System
+local notifyHolder = Instance.new("Frame")
+notifyHolder.Name = "Notifications"
+notifyHolder.Size = UDim2.fromOffset(270, 260)
+notifyHolder.Position = UDim2.new(1, -16, 1, -16)
+notifyHolder.AnchorPoint = Vector2.new(1, 1)
+notifyHolder.BackgroundTransparency = 1
+notifyHolder.ZIndex = 50
+notifyHolder.Parent = screenGui
+
+local notifyLayout = Instance.new("UIListLayout")
+notifyLayout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+notifyLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+notifyLayout.Padding = UDim.new(0, 8)
+notifyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+notifyLayout.Parent = notifyHolder
+
+local notifyCounter = 0
+local function pushNotification(titleText, bodyText, accentColor)
+	if cleanedUp or not screenGui.Parent then
+		return
+	end
+	notifyCounter += 1
+
+	local toast = Instance.new("Frame")
+	toast.LayoutOrder = notifyCounter
+	toast.Size = UDim2.new(1, 0, 0, 56)
+	toast.BackgroundColor3 = Color3.fromRGB(22, 23, 32)
+	toast.BackgroundTransparency = 0.08
+	toast.BorderSizePixel = 0
+	toast.Parent = notifyHolder
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 8)
+	c.Parent = toast
+
+	local s = Instance.new("UIStroke")
+	s.Color = accentColor or Color3.fromRGB(110, 92, 240)
+	s.Thickness = 1
+	s.Transparency = 0.25
+	s.Parent = toast
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(0, 3, 1, -12)
+	bar.Position = UDim2.fromOffset(6, 6)
+	bar.BackgroundColor3 = accentColor or Color3.fromRGB(110, 92, 240)
+	bar.BorderSizePixel = 0
+	bar.Parent = toast
+
+	local bc = Instance.new("UICorner")
+	bc.CornerRadius = UDim.new(0, 2)
+	bc.Parent = bar
+
+	local tLabel = Instance.new("TextLabel")
+	tLabel.Size = UDim2.new(1, -24, 0, 18)
+	tLabel.Position = UDim2.fromOffset(16, 8)
+	tLabel.BackgroundTransparency = 1
+	tLabel.Text = titleText
+	tLabel.TextColor3 = Color3.fromRGB(242, 244, 252)
+	tLabel.TextSize = 13
+	tLabel.Font = Enum.Font.GothamSemibold
+	tLabel.TextXAlignment = Enum.TextXAlignment.Left
+	tLabel.Parent = toast
+
+	local bLabel = Instance.new("TextLabel")
+	bLabel.Size = UDim2.new(1, -24, 0, 16)
+	bLabel.Position = UDim2.fromOffset(16, 28)
+	bLabel.BackgroundTransparency = 1
+	bLabel.Text = bodyText
+	bLabel.TextColor3 = Color3.fromRGB(170, 176, 196)
+	bLabel.TextSize = 12
+	bLabel.Font = Enum.Font.Gotham
+	bLabel.TextXAlignment = Enum.TextXAlignment.Left
+	bLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	bLabel.Parent = toast
+
+	task.delay(2.4, function()
+		if not toast or not toast.Parent then
+			return
+		end
+		local tween = TweenService:Create(toast, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+			BackgroundTransparency = 1,
+		})
+		TweenService:Create(s, TweenInfo.new(0.22), { Transparency = 1 }):Play()
+		TweenService:Create(bar, TweenInfo.new(0.22), { BackgroundTransparency = 1 }):Play()
+		TweenService:Create(tLabel, TweenInfo.new(0.22), { TextTransparency = 1 }):Play()
+		TweenService:Create(bLabel, TweenInfo.new(0.22), { TextTransparency = 1 }):Play()
+		tween:Play()
+		tween.Completed:Once(function()
+			if toast and toast.Parent then
+				toast:Destroy()
+			end
+		end)
+	end)
+end
+
+-- Left Sidebar
+local sidebar = Instance.new("Frame")
+sidebar.Name = "Sidebar"
+sidebar.Size = UDim2.new(0, 136, 1, 0)
+sidebar.BackgroundColor3 = Color3.fromRGB(21, 22, 30)
+sidebar.BackgroundTransparency = 0.1
+sidebar.BorderSizePixel = 0
+sidebar.Parent = body
+
+local sideDivider = Instance.new("Frame")
+sideDivider.Size = UDim2.new(0, 1, 1, 0)
+sideDivider.Position = UDim2.new(1, -1, 0, 0)
+sideDivider.BackgroundColor3 = Color3.fromRGB(52, 50, 74)
+sideDivider.BorderSizePixel = 0
+sideDivider.Parent = sidebar
+
+local sideList = Instance.new("Frame")
+sideList.Size = UDim2.new(1, -16, 1, -16)
+sideList.Position = UDim2.fromOffset(8, 8)
+sideList.BackgroundTransparency = 1
+sideList.Parent = sidebar
+
+local sideLayout = Instance.new("UIListLayout")
+sideLayout.Padding = UDim.new(0, 6)
+sideLayout.SortOrder = Enum.SortOrder.LayoutOrder
+sideLayout.Parent = sideList
+
+-- Content Area
+local content = Instance.new("Frame")
+content.Name = "Content"
+content.Size = UDim2.new(1, -136, 1, 0)
+content.Position = UDim2.fromOffset(136, 0)
+content.BackgroundTransparency = 1
+content.Parent = body
+
+local pages = {}
+local tabButtons = {}
+
+local function selectTab(tabName)
+	for name, page in pairs(pages) do
+		page.Visible = (name == tabName)
+	end
+	for name, info in pairs(tabButtons) do
+		local isSelected = (name == tabName)
+		local targetBg = isSelected and Color3.fromRGB(86, 72, 210) or Color3.fromRGB(30, 32, 42)
+		local targetText = isSelected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(185, 190, 206)
+		TweenService:Create(info.button, TweenInfo.new(0.15), {
+			BackgroundColor3 = targetBg,
+			TextColor3 = targetText,
+		}):Play()
+	end
+end
+
+local function createTab(name, order)
+	local btn = Instance.new("TextButton")
+	btn.Name = name .. "Tab"
+	btn.LayoutOrder = order
+	btn.Size = UDim2.new(1, 0, 0, 34)
+	btn.BackgroundColor3 = Color3.fromRGB(30, 32, 42)
+	btn.BorderSizePixel = 0
+	btn.Text = name
+	btn.TextColor3 = Color3.fromRGB(185, 190, 206)
+	btn.TextSize = 13
+	btn.Font = Enum.Font.GothamMedium
+	btn.AutoButtonColor = false
+	btn.Parent = sideList
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 7)
+	c.Parent = btn
+
+	local page = Instance.new("ScrollingFrame")
+	page.Name = name .. "Page"
+	page.Size = UDim2.new(1, -24, 1, -24)
+	page.Position = UDim2.fromOffset(12, 12)
+	page.BackgroundTransparency = 1
+	page.BorderSizePixel = 0
+	page.CanvasSize = UDim2.new(0, 0, 0, 0)
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.ScrollBarThickness = 3
+	page.ScrollBarImageColor3 = Color3.fromRGB(94, 86, 168)
+	page.Visible = false
+	page.Parent = content
+
+	local pageLayout = Instance.new("UIListLayout")
+	pageLayout.Padding = UDim.new(0, 10)
+	pageLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	pageLayout.Parent = page
+
+	pages[name] = page
+	tabButtons[name] = { button = btn }
+
+	track(btn.MouseButton1Click, function()
+		selectTab(name)
+	end)
+
+	return page
+end
+
+local function addSectionCard(parentPage, order, heading, subtext)
+	local card = Instance.new("Frame")
+	card.LayoutOrder = order
+	card.Size = UDim2.new(1, -4, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.BackgroundColor3 = Color3.fromRGB(27, 29, 39)
+	card.BackgroundTransparency = 0.15
+	card.BorderSizePixel = 0
+	card.Parent = parentPage
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 9)
+	c.Parent = card
+
+	local s = Instance.new("UIStroke")
+	s.Color = Color3.fromRGB(64, 62, 94)
+	s.Thickness = 1
+	s.Parent = card
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 11)
+	pad.PaddingBottom = UDim.new(0, 11)
+	pad.PaddingLeft = UDim.new(0, 13)
+	pad.PaddingRight = UDim.new(0, 13)
+	pad.Parent = card
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 4)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = card
+
+	local h = Instance.new("TextLabel")
+	h.LayoutOrder = 1
+	h.Size = UDim2.new(1, 0, 0, 18)
+	h.BackgroundTransparency = 1
+	h.Text = heading
+	h.TextColor3 = Color3.fromRGB(240, 242, 250)
+	h.TextSize = 14
+	h.Font = Enum.Font.GothamSemibold
+	h.TextXAlignment = Enum.TextXAlignment.Left
+	h.Parent = card
+
+	if subtext and subtext ~= "" then
+		local sub = Instance.new("TextLabel")
+		sub.LayoutOrder = 2
+		sub.Size = UDim2.new(1, 0, 0, 0)
+		sub.AutomaticSize = Enum.AutomaticSize.Y
+		sub.BackgroundTransparency = 1
+		sub.Text = subtext
+		sub.TextColor3 = Color3.fromRGB(168, 174, 194)
+		sub.TextSize = 12
+		sub.Font = Enum.Font.Gotham
+		sub.TextWrapped = true
+		sub.TextXAlignment = Enum.TextXAlignment.Left
+		sub.Parent = card
+	end
+
+	return card
+end
+
+local function addActionButton(parentPage, order, label, callback)
+	local btn = Instance.new("TextButton")
+	btn.LayoutOrder = order
+	btn.Size = UDim2.new(1, -4, 0, 36)
+	btn.BackgroundColor3 = Color3.fromRGB(34, 37, 49)
+	btn.BorderSizePixel = 0
+	btn.Text = label
+	btn.TextColor3 = Color3.fromRGB(234, 237, 248)
+	btn.TextSize = 13
+	btn.Font = Enum.Font.GothamMedium
+	btn.AutoButtonColor = false
+	btn.Parent = parentPage
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 8)
+	c.Parent = btn
+
+	local s = Instance.new("UIStroke")
+	s.Color = Color3.fromRGB(66, 64, 96)
+	s.Thickness = 1
+	s.Parent = btn
+
+	track(btn.MouseEnter, function()
+		TweenService:Create(btn, TweenInfo.new(0.14), { BackgroundColor3 = Color3.fromRGB(48, 50, 68) }):Play()
+	end)
+	track(btn.MouseLeave, function()
+		TweenService:Create(btn, TweenInfo.new(0.14), { BackgroundColor3 = Color3.fromRGB(34, 37, 49) }):Play()
+	end)
+	track(btn.MouseButton1Click, callback)
+	return btn
+end
+
+-- Custom Vector Icons (no external asset dependencies)
+local function buildGasTankIcon(container)
+	local cap = Instance.new("Frame")
+	cap.Size = UDim2.fromOffset(10, 4)
+	cap.Position = UDim2.new(0.5, 0, 0, 5)
+	cap.AnchorPoint = Vector2.new(0.5, 0)
+	cap.BackgroundColor3 = Color3.fromRGB(147, 197, 253)
+	cap.BorderSizePixel = 0
+	cap.Parent = container
+	Instance.new("UICorner", cap).CornerRadius = UDim.new(0, 2)
+
+	local tank = Instance.new("Frame")
+	tank.Size = UDim2.fromOffset(16, 20)
+	tank.Position = UDim2.new(0.5, 0, 0, 10)
+	tank.AnchorPoint = Vector2.new(0.5, 0)
+	tank.BackgroundColor3 = Color3.fromRGB(59, 130, 246)
+	tank.BackgroundTransparency = 0.25
+	tank.BorderSizePixel = 0
+	tank.Parent = container
+	Instance.new("UICorner", tank).CornerRadius = UDim.new(0, 5)
+
+	local ts = Instance.new("UIStroke")
+	ts.Color = Color3.fromRGB(147, 197, 253)
+	ts.Thickness = 1.5
+	ts.Parent = tank
+
+	local gauge = Instance.new("Frame")
+	gauge.Size = UDim2.fromOffset(10, 3)
+	gauge.Position = UDim2.new(0.5, 0, 0.48, 0)
+	gauge.AnchorPoint = Vector2.new(0.5, 0.5)
+	gauge.BackgroundColor3 = Color3.fromRGB(224, 242, 254)
+	gauge.BorderSizePixel = 0
+	gauge.Parent = tank
+	Instance.new("UICorner", gauge).CornerRadius = UDim.new(1, 0)
+end
+
+local function buildCrossedBladesIcon(container)
+	for _, angle in ipairs({ 42, -42 }) do
+		local blade = Instance.new("Frame")
+		blade.Size = UDim2.fromOffset(4, 24)
+		blade.Position = UDim2.fromScale(0.5, 0.5)
+		blade.AnchorPoint = Vector2.new(0.5, 0.5)
+		blade.Rotation = angle
+		blade.BackgroundColor3 = Color3.fromRGB(216, 180, 254)
+		blade.BorderSizePixel = 0
+		blade.Parent = container
+		Instance.new("UICorner", blade).CornerRadius = UDim.new(0, 2)
+
+		local guard = Instance.new("Frame")
+		guard.Size = UDim2.fromOffset(9, 2)
+		guard.Position = UDim2.new(0.5, 0, 1, -6)
+		guard.AnchorPoint = Vector2.new(0.5, 0.5)
+		guard.BackgroundColor3 = Color3.fromRGB(147, 197, 253)
+		guard.BorderSizePixel = 0
+		guard.Parent = blade
+	end
+end
+
+-- Toggle Switch Builder
+local function createToggleSwitch(parentFrame)
+	local switchTrack = Instance.new("TextButton")
+	switchTrack.Name = "ToggleSwitch"
+	switchTrack.Size = UDim2.fromOffset(46, 24)
+	switchTrack.BackgroundColor3 = Color3.fromRGB(58, 60, 76)
+	switchTrack.BorderSizePixel = 0
+	switchTrack.Text = ""
+	switchTrack.AutoButtonColor = false
+	switchTrack.Parent = parentFrame
+
+	local trackCorner = Instance.new("UICorner")
+	trackCorner.CornerRadius = UDim.new(1, 0)
+	trackCorner.Parent = switchTrack
+
+	local trackStroke = Instance.new("UIStroke")
+	trackStroke.Color = Color3.fromRGB(84, 86, 110)
+	trackStroke.Thickness = 1
+	trackStroke.Parent = switchTrack
+
+	local knob = Instance.new("Frame")
+	knob.Name = "Knob"
+	knob.Size = UDim2.fromOffset(18, 18)
+	knob.Position = UDim2.new(0, 3, 0.5, 0)
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.BackgroundColor3 = Color3.fromRGB(240, 242, 250)
+	knob.BorderSizePixel = 0
+	knob.Parent = switchTrack
+
+	local knobCorner = Instance.new("UICorner")
+	knobCorner.CornerRadius = UDim.new(1, 0)
+	knobCorner.Parent = knob
+
+	local function setVisual(isOn, isLoading)
+		local targetColor = if isLoading
+			then Color3.fromRGB(124, 96, 48)
+			elseif isOn then Color3.fromRGB(34, 197, 94)
+			else Color3.fromRGB(58, 60, 76)
+		local strokeColor = if isOn
+			then Color3.fromRGB(74, 222, 128)
+			else Color3.fromRGB(84, 86, 110)
+		local targetPos = if isOn
+			then UDim2.new(0, 25, 0.5, 0)
+			else UDim2.new(0, 3, 0.5, 0)
+
+		TweenService:Create(switchTrack, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			BackgroundColor3 = targetColor,
+		}):Play()
+		TweenService:Create(trackStroke, TweenInfo.new(0.18), {
+			Color = strokeColor,
+		}):Play()
+		TweenService:Create(knob, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Position = targetPos,
+		}):Play()
+	end
+
+	return {
+		button = switchTrack,
+		setVisual = setVisual,
+	}
+end
+
+-- Tabs
+local homePage = createTab("Home", 1)
+local gameplayPage = createTab("Gameplay", 2)
+local scriptsPage = createTab("Scripts", 3)
+local settingsPage = createTab("Settings", 4)
+
+-- Home Page
+addSectionCard(
+	homePage,
+	1,
+	"Welcome to Krink",
+	string.format(
+		"Player: %s\nPlaceId: %d\nToggle UI: RightShift",
+		localPlayer and localPlayer.Name or "Unknown",
+		game.PlaceId
+	)
+)
+addSectionCard(
+	homePage,
+	2,
+	"Gameplay Features",
+	"Open the Gameplay tab to toggle Infinite Gas and Infinite Blades with real-time status and local preference saving."
+)
+
+-- ============================================================================
+-- Gameplay Tab
+-- ============================================================================
+local gameplayHeader = Instance.new("Frame")
+gameplayHeader.Name = "GameplayHeader"
+gameplayHeader.LayoutOrder = 1
+gameplayHeader.Size = UDim2.new(1, -4, 0, 58)
+gameplayHeader.BackgroundColor3 = Color3.fromRGB(27, 28, 42)
+gameplayHeader.BackgroundTransparency = 0.14
+gameplayHeader.BorderSizePixel = 0
+gameplayHeader.Parent = gameplayPage
+
+Instance.new("UICorner", gameplayHeader).CornerRadius = UDim.new(0, 10)
+local headerStroke = Instance.new("UIStroke")
+headerStroke.Color = Color3.fromRGB(108, 92, 224)
+headerStroke.Thickness = 1
+headerStroke.Transparency = 0.35
+headerStroke.Parent = gameplayHeader
+
+local headerGrad = Instance.new("UIGradient")
+headerGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(48, 38, 86)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(26, 34, 58)),
+})
+headerGrad.Rotation = 15
+headerGrad.Parent = gameplayHeader
+
+local gpTitle = Instance.new("TextLabel")
+gpTitle.Size = UDim2.new(1, -140, 0, 20)
+gpTitle.Position = UDim2.fromOffset(14, 10)
+gpTitle.BackgroundTransparency = 1
+gpTitle.Text = "Gameplay Features"
+gpTitle.TextColor3 = Color3.fromRGB(244, 246, 255)
+gpTitle.TextSize = 15
+gpTitle.Font = Enum.Font.GothamBold
+gpTitle.TextXAlignment = Enum.TextXAlignment.Left
+gpTitle.Parent = gameplayHeader
+
+local gpSub = Instance.new("TextLabel")
+gpSub.Size = UDim2.new(1, -140, 0, 16)
+gpSub.Position = UDim2.fromOffset(14, 31)
+gpSub.BackgroundTransparency = 1
+gpSub.Text = "Master control & independent toggles"
+gpSub.TextColor3 = Color3.fromRGB(178, 184, 210)
+gpSub.TextSize = 11
+gpSub.Font = Enum.Font.Gotham
+gpSub.TextXAlignment = Enum.TextXAlignment.Left
+gpSub.Parent = gameplayHeader
+
+local masterLabel = Instance.new("TextLabel")
+masterLabel.Size = UDim2.fromOffset(56, 20)
+masterLabel.Position = UDim2.new(1, -118, 0.5, 0)
+masterLabel.AnchorPoint = Vector2.new(0, 0.5)
+masterLabel.BackgroundTransparency = 1
+masterLabel.Text = "Master"
+masterLabel.TextColor3 = Color3.fromRGB(214, 218, 236)
+masterLabel.TextSize = 12
+masterLabel.Font = Enum.Font.GothamSemibold
+masterLabel.TextXAlignment = Enum.TextXAlignment.Right
+masterLabel.Parent = gameplayHeader
+
+local masterToggle = createToggleSwitch(gameplayHeader)
+masterToggle.button.Position = UDim2.new(1, -58, 0.5, 0)
+masterToggle.button.AnchorPoint = Vector2.new(0, 0.5)
+
+local function createFeatureCard(opts)
+	local card = Instance.new("Frame")
+	card.Name = opts.name .. "Card"
+	card.LayoutOrder = opts.order
+	card.Size = UDim2.new(1, -4, 0, 88)
+	card.BackgroundColor3 = Color3.fromRGB(26, 27, 38)
+	card.BackgroundTransparency = 0.16
+	card.BorderSizePixel = 0
+	card.Parent = gameplayPage
+
+	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(72, 70, 108)
+	stroke.Thickness = 1
+	stroke.Transparency = 0.25
+	stroke.Parent = card
+
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(34, 33, 52)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(24, 28, 42)),
+	})
+	grad.Rotation = 160
+	grad.Parent = card
+
+	track(card.MouseEnter, function()
+		TweenService:Create(card, TweenInfo.new(0.15), { BackgroundTransparency = 0.06 }):Play()
+		TweenService:Create(stroke, TweenInfo.new(0.15), {
+			Color = Color3.fromRGB(116, 104, 240),
+			Transparency = 0.05,
+		}):Play()
+	end)
+	track(card.MouseLeave, function()
+		TweenService:Create(card, TweenInfo.new(0.15), { BackgroundTransparency = 0.16 }):Play()
+		TweenService:Create(stroke, TweenInfo.new(0.15), {
+			Color = Color3.fromRGB(72, 70, 108),
+			Transparency = 0.25,
+		}):Play()
+	end)
+
+	local iconBox = Instance.new("Frame")
+	iconBox.Size = UDim2.fromOffset(38, 38)
+	iconBox.Position = UDim2.fromOffset(14, 14)
+	iconBox.BackgroundColor3 = Color3.fromRGB(36, 38, 58)
+	iconBox.BorderSizePixel = 0
+	iconBox.Parent = card
+	Instance.new("UICorner", iconBox).CornerRadius = UDim.new(0, 9)
+
+	local iconStroke = Instance.new("UIStroke")
+	iconStroke.Color = Color3.fromRGB(88, 96, 168)
+	iconStroke.Thickness = 1
+	iconStroke.Transparency = 0.3
+	iconStroke.Parent = iconBox
+
+	opts.buildIcon(iconBox)
+
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.Name = "FeatureName"
+	nameLabel.Size = UDim2.new(1, -135, 0, 18)
+	nameLabel.Position = UDim2.fromOffset(62, 13)
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.Text = opts.title
+	nameLabel.TextColor3 = Color3.fromRGB(244, 246, 255)
+	nameLabel.TextSize = 14
+	nameLabel.Font = Enum.Font.GothamBold
+	nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+	nameLabel.Parent = card
+
+	local descLabel = Instance.new("TextLabel")
+	descLabel.Name = "Description"
+	descLabel.Size = UDim2.new(1, -135, 0, 26)
+	descLabel.Position = UDim2.fromOffset(62, 32)
+	descLabel.BackgroundTransparency = 1
+	descLabel.Text = opts.description
+	descLabel.TextColor3 = Color3.fromRGB(168, 174, 196)
+	descLabel.TextSize = 11
+	descLabel.Font = Enum.Font.Gotham
+	descLabel.TextWrapped = true
+	descLabel.TextXAlignment = Enum.TextXAlignment.Left
+	descLabel.TextYAlignment = Enum.TextYAlignment.Top
+	descLabel.Parent = card
+
+	local statusRow = Instance.new("Frame")
+	statusRow.Size = UDim2.new(1, -135, 0, 16)
+	statusRow.Position = UDim2.fromOffset(62, 62)
+	statusRow.BackgroundTransparency = 1
+	statusRow.Parent = card
+
+	local dot = Instance.new("Frame")
+	dot.Name = "Indicator"
+	dot.Size = UDim2.fromOffset(8, 8)
+	dot.Position = UDim2.new(0, 0, 0.5, 0)
+	dot.AnchorPoint = Vector2.new(0, 0.5)
+	dot.BackgroundColor3 = Color3.fromRGB(113, 113, 122)
+	dot.BorderSizePixel = 0
+	dot.Parent = statusRow
+	Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.Name = "StatusText"
+	statusLabel.Size = UDim2.new(1, -14, 1, 0)
+	statusLabel.Position = UDim2.fromOffset(14, 0)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.Text = "Disabled"
+	statusLabel.TextColor3 = Color3.fromRGB(161, 161, 170)
+	statusLabel.TextSize = 11
+	statusLabel.Font = Enum.Font.GothamSemibold
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.Parent = statusRow
+
+	local toggle = createToggleSwitch(card)
+	toggle.button.Position = UDim2.new(1, -58, 0.5, 0)
+	toggle.button.AnchorPoint = Vector2.new(0, 0.5)
+
+	local function setStatus(stateKind, customText)
+		if stateKind == "enabled" then
+			dot.BackgroundColor3 = Color3.fromRGB(34, 197, 94)
+			statusLabel.TextColor3 = Color3.fromRGB(74, 222, 128)
+			statusLabel.Text = customText or "Enabled"
+			toggle.setVisual(true, false)
+		elseif stateKind == "loading" then
+			dot.BackgroundColor3 = Color3.fromRGB(245, 158, 11)
+			statusLabel.TextColor3 = Color3.fromRGB(251, 191, 36)
+			statusLabel.Text = customText or "Loading..."
+			toggle.setVisual(false, true)
+		elseif stateKind == "unavailable" or stateKind == "error" then
+			dot.BackgroundColor3 = Color3.fromRGB(239, 68, 68)
+			statusLabel.TextColor3 = Color3.fromRGB(248, 113, 113)
+			statusLabel.Text = customText or (if stateKind == "unavailable" then "Unavailable" else "Error")
+			toggle.setVisual(false, false)
+		else
+			dot.BackgroundColor3 = Color3.fromRGB(113, 113, 122)
+			statusLabel.TextColor3 = Color3.fromRGB(161, 161, 170)
+			statusLabel.Text = customText or "Disabled"
+			toggle.setVisual(false, false)
+		end
+	end
+
+	return {
+		card = card,
+		toggle = toggle,
+		setStatus = setStatus,
+	}
+end
+
+local gasCard = createFeatureCard({
+	name = "InfiniteGas",
+	title = "Infinite Gas",
+	description = "Keeps the gas supply from running out.",
+	order = 2,
+	buildIcon = buildGasTankIcon,
+})
+
+local bladesCard = createFeatureCard({
+	name = "InfiniteBlades",
+	title = "Infinite Blades",
+	description = "Keeps blade supply at 8/8 so blades never run out on reload.",
+	order = 3,
+	buildIcon = buildCrossedBladesIcon,
+})
+
+local prefs = loadPreferences()
+local busy = { gas = false, blades = false }
+
+local function syncMasterSwitch()
+	local bothOn = GameplayFeatures._state.gas and GameplayFeatures._state.blades
+	masterToggle.setVisual(bothOn, false)
+end
+
+local function applyFeatureToggle(key, targetState, silent)
+	if busy[key] then
+		return false
+	end
+	busy[key] = true
+
+	local card = if key == "gas" then gasCard else bladesCard
+	local displayName = if key == "gas" then "Infinite Gas" else "Infinite Blades"
+	local setter = if key == "gas" then GameplayFeatures.setInfiniteGas else GameplayFeatures.setInfiniteBlades
+
+	card.setStatus("loading", if targetState then "Enabling..." else "Disabling...")
+	task.wait(0.05)
+
+	local ok, err = setter(targetState)
+	if ok then
+		prefs[key] = targetState
+		savePreferences(prefs)
+		card.setStatus(if targetState then "enabled" else "disabled")
+		if not silent then
+			pushNotification(
+				displayName,
+				if targetState then "Enabled" else "Disabled",
+				if targetState then Color3.fromRGB(34, 197, 94) else Color3.fromRGB(113, 113, 122)
+			)
+		end
+	else
+		prefs[key] = false
+		savePreferences(prefs)
+		card.setStatus("unavailable", "Unavailable: " .. tostring(err or "Unsupported"))
+		if not silent then
+			pushNotification(displayName, tostring(err or "Unavailable in this game"), Color3.fromRGB(239, 68, 68))
+		end
+	end
+
+	syncMasterSwitch()
+	busy[key] = false
+	return ok
+end
+
+track(gasCard.toggle.button.MouseButton1Click, function()
+	task.spawn(applyFeatureToggle, "gas", not GameplayFeatures._state.gas, false)
+end)
+
+track(bladesCard.toggle.button.MouseButton1Click, function()
+	task.spawn(applyFeatureToggle, "blades", not GameplayFeatures._state.blades, false)
+end)
+
+track(masterToggle.button.MouseButton1Click, function()
+	task.spawn(function()
+		local target = not (GameplayFeatures._state.gas and GameplayFeatures._state.blades)
+		local gasOk = applyFeatureToggle("gas", target, true)
+		local bladesOk = applyFeatureToggle("blades", target, true)
+		if gasOk or bladesOk then
+			pushNotification(
+				"Gameplay Features",
+				if target then "All features enabled" else "All features disabled",
+				if target then Color3.fromRGB(34, 197, 94) else Color3.fromRGB(113, 113, 122)
+			)
+		end
+	end)
+end)
+
+-- Scripts & Settings Tabs
+addSectionCard(
+	scriptsPage,
+	1,
+	"Scripts",
+	"No extra scripts added yet. Ask to add buttons, toggles, or utilities here."
+)
+
+addSectionCard(
+	settingsPage,
+	1,
+	"Keybind",
+	"Press RightShift to hide or show Krink."
+)
+addActionButton(settingsPage, 2, "Unload Krink UI", destroyUI)
+
+-- Toggle visibility with RightShift
+track(UserInputService.InputBegan, function(input, gameProcessed)
+	if not gameProcessed and input.KeyCode == Enum.KeyCode.RightShift then
+		screenGui.Enabled = not screenGui.Enabled
+	end
+end)
+
+-- Initialize saved preferences & check availability
+task.spawn(function()
+	local gasSupported, gasErr = GameplayFeatures.checkSupport("gas")
+	if not gasSupported then
+		gasCard.setStatus("unavailable", "Unavailable: " .. tostring(gasErr))
+	elseif prefs.gas then
+		applyFeatureToggle("gas", true, true)
+	else
+		gasCard.setStatus("disabled")
+	end
+
+	local bladesSupported, bladesErr = GameplayFeatures.checkSupport("blades")
+	if not bladesSupported then
+		bladesCard.setStatus("unavailable", "Unavailable: " .. tostring(bladesErr))
+	elseif prefs.blades then
+		applyFeatureToggle("blades", true, true)
+	else
+		bladesCard.setStatus("disabled")
+	end
+
+	syncMasterSwitch()
+end)
+
+selectTab("Gameplay")
